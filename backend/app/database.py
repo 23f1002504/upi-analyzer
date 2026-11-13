@@ -1,7 +1,7 @@
 import os, pathlib
 from datetime import datetime
 from sqlalchemy import (create_engine, Column, String, Float, DateTime, Integer,
-                        Boolean, Index, text, inspect)
+                        Boolean, Index, UniqueConstraint, text, inspect)
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 DB_URL = os.getenv("DATABASE_URL", "sqlite:///./data/upi.db")
@@ -56,6 +56,21 @@ class Suggestion(Base):
     message    = Column(String, nullable=False)
     status     = Column(String, default="new")
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class MerchantRule(Base):
+    """Learned merchant -> category memory, per user. source: 'user' (taught by the user) or 'ai'."""
+    __tablename__ = "merchant_rules"
+    id               = Column(Integer, primary_key=True, autoincrement=True)
+    user_id          = Column(Integer, nullable=False, index=True)
+    merchant_key     = Column(String, nullable=False)
+    merchant_example = Column(String, nullable=True)
+    category         = Column(String, nullable=False)
+    source           = Column(String, default="user")
+    confidence       = Column(Float, default=1.0)
+    created_at       = Column(DateTime, default=datetime.utcnow)
+    updated_at       = Column(DateTime, default=datetime.utcnow)
+    __table_args__ = (UniqueConstraint("user_id", "merchant_key", name="uq_rule_user_key"),)
 
 
 def init_db():

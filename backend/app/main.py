@@ -1,10 +1,12 @@
 import io, math
+from collections import Counter
 from datetime import datetime, timedelta
 from typing import Optional, List
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import pandas as pd
 from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -13,10 +15,11 @@ from .pdf_parser import UPIPDFParser
 from .analytics import AnalyticsEngine
 from .models import Transaction
 from .csv_parsers import parse_any_csv
-from .database import init_db, get_db, SessionLocal, TransactionDB, SiteContent, Suggestion
+from .database import init_db, get_db, SessionLocal, TransactionDB, SiteContent, Suggestion, MerchantRule
 from .auth import (UserDB, hash_pw, verify_pw, create_token,
                    get_current_user, require_user, require_admin)
-from . import rag_service
+from . import rag_service, agent, insights
+from . import categorizer as cz
 
 app = FastAPI(title="UPI Transaction Analyzer")
 
@@ -35,7 +38,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 _pdf = UPIPDFParser()
 
 DEFAULT_CATEGORIES = ['Credit Card', 'Education', 'Entertainment', 'Food & Grocery', 'Healthcare',
-                      'Other', 'Shopping', 'Transfer', 'Transport', 'Travel', 'Utilities']
+                      'Income', 'Other', 'Shopping', 'Transfer', 'Transport', 'Travel', 'Utilities']
 
 DEFAULT_ABOUT = {
     "about_title": "UPI Transaction Analyzer",
@@ -95,12 +98,16 @@ def _safe(o):
     if isinstance(o, float) and (math.isnan(o) or math.isinf(o)): return None
     return o
 
-def _row(t: TransactionDB) -> dict:
-    custom = t.custom_category
+def _rules(db: Session, uid: int) -> cz.RuleSet:
+    return cz.RuleSet(db.query(MerchantRule).filter(MerchantRule.user_id == uid).all())
+
+def _row(t: TransactionDB, rules: cz.RuleSet) -> dict:
+    cat, source, conf = cz.effective(t.category, t.custom_category, t.merchant, rules)
     return {"id": t.id, "date": t.date.isoformat(), "time": t.time, "amount": t.amount,
             "transaction_type": t.transaction_type, "merchant": t.merchant,
-            "category": custom or t.category or "Other", "base_category": t.category,
-            "custom_category": custom, "note": t.note or "", "cashback": t.cashback or 0.0,
+            "category": cat, "cat_source": source, "cat_confidence": conf,
+            "base_category": t.category, "custom_category": t.custom_category,
+            "note": t.note or "", "cashback": t.cashback or 0.0,
             "included": True if t.included is None else bool(t.included)}
 
 def _parse_day(s: str, end: bool = False) -> datetime:
@@ -118,11 +125,20 @@ def _query(db: Session, uid: int, date_from=None, date_to=None, all_rows=False) 
         q = q.filter((TransactionDB.included == True) | (TransactionDB.included == None))  # noqa: E712
     return q.order_by(TransactionDB.date.desc(), TransactionDB.id.desc()).all()
 
-def _to_models(txns: List[TransactionDB]) -> List[Transaction]:
+def _to_models(txns: List[TransactionDB], rules: cz.RuleSet) -> List[Transaction]:
     return [Transaction(date=t.date, time=t.time or "00:00", amount=t.amount,
                         transaction_type=t.transaction_type, merchant=t.merchant,
-                        category=t.custom_category or t.category, note=t.note or "",
-                        cashback=t.cashback or 0.0) for t in txns]
+                        category=cz.effective(t.category, t.custom_category, t.merchant, rules)[0],
+                        note=t.note or "", cashback=t.cashback or 0.0) for t in txns]
+
+def _df(txns: List[TransactionDB], rules: cz.RuleSet) -> pd.DataFrame:
+    """One row per counted transaction (failed payments never moved money)."""
+    rows = [{"id": t.id, "date": t.date, "type": t.transaction_type, "amount": float(t.amount), "merchant": t.merchant,
+             "category": cz.effective(t.category, t.custom_category, t.merchant, rules)[0]}
+            for t in txns if (t.note or "").upper() != "FAILED"]
+    df = pd.DataFrame(rows, columns=["id", "date", "type", "amount", "merchant", "category"])
+    df["date"] = pd.to_datetime(df["date"])
+    return df
 
 def _dedup_insert(db: Session, rows: list, source: str, uid: int):
     """Insert only what the user does not already have.
@@ -261,8 +277,11 @@ async def upload_csv(file: UploadFile = File(...), db: Session = Depends(get_db)
 @app.get("/api/transactions")
 def get_transactions(date_from: str = None, date_to: str = None, db: Session = Depends(get_db),
                      user: UserDB = Depends(require_user)):
+    rules = _rules(db, user.id)
     txns = _query(db, user.id, date_from, date_to, all_rows=True)
-    return JSONResponse(_safe({"transactions": [_row(t) for t in txns], "count": len(txns)}))
+    unknown = cz.unknown_merchants(txns, rules)
+    return JSONResponse(_safe({"transactions": [_row(t, rules) for t in txns], "count": len(txns),
+                               "unknown_merchants": len(unknown), "unknown_transactions": sum(g["n"] for g in unknown)}))
 
 @app.delete("/api/transactions")
 def clear_transactions(db: Session = Depends(get_db), user: UserDB = Depends(require_user)):
@@ -276,7 +295,7 @@ def analytics(date_from: str = None, date_to: str = None, db: Session = Depends(
     txns = _query(db, user.id, date_from, date_to)
     if not txns:
         raise HTTPException(404, "No transactions in the selected range")
-    return JSONResponse(_safe(AnalyticsEngine(_to_models(txns)).get_analytics()))
+    return JSONResponse(_safe(AnalyticsEngine(_to_models(txns, _rules(db, user.id))).get_analytics()))
 
 @app.get("/api/date-range")
 def date_range(db: Session = Depends(get_db), user: UserDB = Depends(require_user)):
@@ -288,11 +307,33 @@ def date_range(db: Session = Depends(get_db), user: UserDB = Depends(require_use
 class UpdateTxnReq(BaseModel):
     included: Optional[bool] = None
     category: Optional[str] = None
+    apply_to_merchant: bool = False
 
 def _categories_for(db: Session, uid: int) -> List[str]:
     custom = {r[0] for r in db.query(TransactionDB.custom_category)
               .filter(TransactionDB.user_id == uid, TransactionDB.custom_category.isnot(None)).all() if r[0]}
-    return sorted(set(DEFAULT_CATEGORIES) | custom)
+    learned = {r[0] for r in db.query(MerchantRule.category).filter(MerchantRule.user_id == uid).all() if r[0]}
+    return sorted(set(DEFAULT_CATEGORIES) | custom | learned)
+
+def _affected(db: Session, uid: int, rules: cz.RuleSet, rule_id: int) -> int:
+    n = 0
+    for t in db.query(TransactionDB).filter(TransactionDB.user_id == uid).all():
+        r = rules.match(t.merchant)
+        if r and r.id == rule_id and not t.custom_category:
+            n += 1
+    return n
+
+def _upsert_rule(db: Session, uid: int, key: str, example: str, cat: str, source: str, conf: float) -> MerchantRule:
+    r = db.query(MerchantRule).filter(MerchantRule.user_id == uid, MerchantRule.merchant_key == key).first()
+    now = datetime.utcnow()
+    if r:
+        r.category, r.source, r.confidence, r.updated_at = cat, source, conf, now
+        r.merchant_example = r.merchant_example or example
+    else:
+        r = MerchantRule(user_id=uid, merchant_key=key, merchant_example=example[:80], category=cat,
+                         source=source, confidence=conf, created_at=now, updated_at=now)
+        db.add(r)
+    return r
 
 @app.patch("/api/transactions/{txn_id}")
 def update_transaction(txn_id: int, req: UpdateTxnReq, db: Session = Depends(get_db),
@@ -306,10 +347,23 @@ def update_transaction(txn_id: int, req: UpdateTxnReq, db: Session = Depends(get
         cat = req.category.strip()[:40]
         if not cat:
             raise HTTPException(400, "Category cannot be empty")
-        t.custom_category = None if cat == t.category else cat
+        if req.apply_to_merchant:
+            key = cz.norm_merchant(t.merchant)
+            if key:
+                if cat == (t.category or "Other"):                       # teaching "back to normal" removes the rule
+                    db.query(MerchantRule).filter(MerchantRule.user_id == user.id, MerchantRule.merchant_key == key).delete()
+                else:
+                    _upsert_rule(db, user.id, key, t.merchant, cat, "user", 1.0)
+                db.flush()
+        rules = _rules(db, user.id)
+        t.custom_category = None if cat == cz.auto_category(t.category, t.merchant, rules) else cat
     db.commit()
-    row = _row(t)
+    rules = _rules(db, user.id)
+    row = _row(t, rules)
     row["all_categories"] = _categories_for(db, user.id)
+    if req.apply_to_merchant and req.category is not None:
+        r = rules.match(t.merchant)
+        row["affected"] = _affected(db, user.id, rules, r.id) if r else 0
     return row
 
 @app.get("/api/categories")
@@ -317,19 +371,85 @@ def get_categories(db: Session = Depends(get_db), user: UserDB = Depends(require
     return {"categories": _categories_for(db, user.id)}
 
 
+# ── smart categorisation (rules + AI) ─────────────────────────────────────────
+@app.post("/api/categorize/auto")
+def categorize_auto(db: Session = Depends(get_db), user: UserDB = Depends(require_user)):
+    txns = _query(db, user.id, all_rows=True)
+    rules = _rules(db, user.id)
+    groups = cz.unknown_merchants(txns, rules)
+    if not groups:
+        return {"classified": 0, "uncertain": 0, "items": [], "remaining": 0, "considered": 0, "error": None, "model": None}
+    allowed = _categories_for(db, user.id)
+    examples = [(r.merchant_example or r.merchant_key, r.category) for r in rules.rows if r.source == "user"][-30:]
+    results, err, model = cz.classify(groups, allowed, examples, rag_service.groq_json)
+    items, uncertain = [], 0
+    for r in results:
+        g = r["group"]
+        if r["keep"]:
+            _upsert_rule(db, user.id, g["key"], g["name"], r["category"], "ai", round(r["confidence"], 2))
+            items.append({"merchant": g["name"], "category": r["category"], "confidence": round(r["confidence"], 2),
+                          "transactions": g["n"]})
+        else:
+            uncertain += 1
+    db.commit()
+    return {"classified": len(items), "uncertain": uncertain, "items": items, "model": model, "error": err,
+            "considered": min(len(groups), cz.MAX_PER_RUN), "remaining": max(0, len(groups) - cz.MAX_PER_RUN)}
+
+@app.get("/api/categorize/rules")
+def list_rules(db: Session = Depends(get_db), user: UserDB = Depends(require_user)):
+    rules = _rules(db, user.id)
+    counts = Counter()
+    for t in db.query(TransactionDB).filter(TransactionDB.user_id == user.id).all():
+        r = rules.match(t.merchant)
+        if r and not t.custom_category:
+            counts[r.id] += 1
+    out = [{"id": r.id, "merchant": r.merchant_example or r.merchant_key, "category": r.category, "source": r.source,
+            "confidence": r.confidence, "transactions": counts[r.id],
+            "updated_at": r.updated_at.isoformat() if r.updated_at else None} for r in rules.rows]
+    out.sort(key=lambda x: (x["source"] != "user", -x["transactions"]))
+    return {"rules": out}
+
+class RuleReq(BaseModel):
+    category: str
+
+@app.patch("/api/categorize/rules/{rule_id}")
+def edit_rule(rule_id: int, req: RuleReq, db: Session = Depends(get_db), user: UserDB = Depends(require_user)):
+    r = db.query(MerchantRule).filter(MerchantRule.id == rule_id, MerchantRule.user_id == user.id).first()
+    cat = req.category.strip()[:40]
+    if not r: raise HTTPException(404, "Rule not found")
+    if not cat: raise HTTPException(400, "Category cannot be empty")
+    r.category, r.source, r.confidence, r.updated_at = cat, "user", 1.0, datetime.utcnow()
+    db.commit()
+    return {"ok": True}
+
+@app.delete("/api/categorize/rules/{rule_id}")
+def delete_rule(rule_id: int, db: Session = Depends(get_db), user: UserDB = Depends(require_user)):
+    db.query(MerchantRule).filter(MerchantRule.id == rule_id, MerchantRule.user_id == user.id).delete()
+    db.commit()
+    return {"ok": True}
+
+
 # ── AI / RAG ──────────────────────────────────────────────────────────────────
+class ChatMsg(BaseModel):
+    role: str
+    content: str
+
 class RAGReq(BaseModel):
     question: str
+    history: List[ChatMsg] = []
 
-def _rag_context(db: Session, uid: int):
+def _ctx(db: Session, uid: int):
+    """Everything the AI features need, computed once per request."""
     txns = _query(db, uid)
     if not txns:
-        return None, None
-    stats = AnalyticsEngine(_to_models(txns)).get_analytics()
+        return None
+    rules = _rules(db, uid)
+    stats = AnalyticsEngine(_to_models(txns, rules)).get_analytics()
     dates = [t.date for t in txns]
     stats["date_range"] = f"{min(dates):%d %b %Y} to {max(dates):%d %b %Y}"
-    docs = rag_service.build_docs([_row(t) for t in txns])
-    return stats, docs
+    docs = rag_service.build_docs([_row(t, rules) for t in txns])
+    return {"txns": txns, "rules": rules, "stats": stats, "docs": docs, "df": _df(txns, rules),
+            "start": f"{min(dates):%Y-%m-%d}", "end": f"{max(dates):%Y-%m-%d}"}
 
 @app.get("/api/rag/status")
 def rag_status(user: Optional[UserDB] = Depends(get_current_user)):
@@ -338,26 +458,62 @@ def rag_status(user: Optional[UserDB] = Depends(get_current_user)):
 
 @app.post("/api/rag/index")
 def rag_index(db: Session = Depends(get_db), user: UserDB = Depends(require_user)):
-    stats, docs = _rag_context(db, user.id)
-    if not docs:
+    c = _ctx(db, user.id)
+    if not c:
         return {"indexed": 0, "status": "empty"}
-    status = rag_service.ensure_index(str(user.id), docs)
-    return {"indexed": len(docs), "status": status}
+    return {"indexed": len(c["docs"]), "status": rag_service.ensure_index(str(user.id), c["docs"])}
+
+def _rag_sources(res: dict) -> dict:
+    hits = res.get("hits") or []
+    rows = [{"date": h.get("date", ""), "merchant": h.get("merchant", ""), "amount": h.get("amount", 0),
+             "type": h.get("type", "sent"), "category": h.get("category", "")} for h in hits[:15]]
+    return {"steps": [{"label": f"Retrieved {len(hits)} relevant transactions", "value": f"{res.get('retrieval', 'keyword')} search"}],
+            "transactions": rows}
 
 @app.post("/api/rag/query")
 def rag_query(req: RAGReq, db: Session = Depends(get_db), user: UserDB = Depends(require_user)):
     q = req.question.strip()
     if not q:
         raise HTTPException(400, "Ask a question first")
-    stats, docs = _rag_context(db, user.id)
-    if not docs:
-        return {"answer": "You have no transactions yet. Import a statement first.", "sources": [], "provider": "none"}
+    c = _ctx(db, user.id)
+    if not c:
+        return {"answer": "You have no transactions yet. Import a statement first.", "sources": None, "provider": "none"}
     try:
-        return rag_service.query(q[:500], user.id, stats, docs)
+        uid = str(user.id)
+        rag_service.ensure_index(uid, c["docs"])
+        tools = agent.DataTools(c["df"], retrieve=lambda text, n: rag_service.retrieve(uid, text, c["docs"], n)[0])
+        ctx = {"start": c["start"], "end": c["end"], "count": len(c["df"]),
+               "categories": sorted(c["df"]["category"].unique().tolist())}
+        res = agent.answer(q[:500], [m.model_dump() for m in req.history], tools, ctx) if rag_service._key() else None
+        if res and res.get("error"):
+            return {"answer": f"AI is unavailable right now. {res['error']}", "error": res["error"], "provider": "groq",
+                    "model": res.get("model"), "sources": None, "grounding": None}
+        if res:
+            return {**res, "provider": "groq"}
+        # no tool support (or no Groq key): classic retrieval-augmented answer
+        res = rag_service.query(q[:500], user.id, c["stats"], c["docs"])
+        if "hits" in res:
+            ev = agent.numbers_in(c["stats"]) + [h.get("amount", 0) for h in res["hits"]]
+            res.update(mode="rag", sources=_rag_sources(res), grounding=agent.grounding(res["answer"], ev))
+        else:
+            res.update(mode="rag", sources=None, grounding=None)
+        return res
     except Exception as e:
         print(f"[rag] query crashed: {type(e).__name__}: {e}")
         return {"answer": f"The AI hit an unexpected error ({type(e).__name__}). Please try again.",
-                "sources": [], "provider": "none", "error": str(e)[:200]}
+                "sources": None, "provider": "none", "error": str(e)[:200]}
+
+class InsightReq(BaseModel):
+    month: Optional[str] = None
+    force: bool = False
+
+@app.post("/api/insights")
+def get_insights(req: InsightReq, db: Session = Depends(get_db), user: UserDB = Depends(require_user)):
+    txns = _query(db, user.id)
+    df = _df(txns, _rules(db, user.id))
+    if df.empty:
+        return {"error": "no_data", "months": []}
+    return JSONResponse(_safe(insights.generate(df, req.month, user.id, rag_service.groq_json, force=req.force)))
 
 
 # ── about + suggestions ───────────────────────────────────────────────────────

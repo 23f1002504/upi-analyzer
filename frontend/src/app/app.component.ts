@@ -21,10 +21,11 @@ const FIXED_COLORS: Record<string, string> = {
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const TAB_NAMES: Record<string, string> = {
   overview: 'Overview', analytics: 'Analytics', transactions: 'Transactions',
-  ai: 'AI Chat', about: 'About', admin: 'Admin',
+  insights: 'Insights', ai: 'AI Chat', about: 'About', admin: 'Admin',
 };
 
-interface Msg { role: 'user' | 'assistant'; text: string; loading?: boolean; meta?: string; error?: boolean; }
+interface Msg { role: 'user' | 'assistant'; text: string; loading?: boolean; meta?: string; error?: boolean;
+                sources?: any; grounding?: any; standalone?: string | null; open?: boolean; }
 interface User { id: number; email: string; name: string; is_admin: boolean; }
 interface AboutBlock { title?: string; items?: string[]; ordered?: boolean; text?: string; }
 
@@ -68,6 +69,15 @@ export class AppComponent implements OnInit, OnDestroy {
   showN = 100;
   editingId: number | null = null;
   editVal = ''; editNew = '';
+
+  // ── smart categorisation ──
+  unknownMerchants = 0; unknownTxns = 0;
+  catBusy = false; catResult: any = null;
+  showRules = false; rules: any[] = []; rulesBusy = false; ruleSearch = '';
+  editApply = true;
+
+  // ── insights ──
+  ins: any = null; insMonth = ''; insLoading = false; insError = '';
 
   // ── chart data ──
   pieData: any[] = []; pieScheme: any = { domain: PALETTE };
@@ -203,6 +213,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
   private resetData() {
     this.analytics = null; this.transactions = []; this.filteredTxns = []; this.totalStored = 0;
+    this.unknownMerchants = 0; this.unknownTxns = 0; this.ins = null; this.insError = ''; this.catResult = null; this.rules = [];
     this.filterFrom = ''; this.filterTo = ''; this.dateMin = ''; this.dateMax = '';
     this.pieData = []; this.monthlyData = []; this.merchantData = []; this.weekdayData = [];
     this.weeklyData = []; this.compareData = []; this.incomeData = []; this.recurringTop = [];
@@ -229,6 +240,7 @@ export class AppComponent implements OnInit, OnDestroy {
     if (t === 'admin') this.loadAdmin();
     if (t === 'ai') { this.checkAi(); this.scrollChat(); }
     if (t === 'about') this.loadAbout();
+    if (t === 'insights' && !this.ins && this.totalStored) this.loadInsights();
   }
   get title(): string { return TAB_NAMES[this.tab] || ''; }
 
@@ -255,7 +267,10 @@ export class AppComponent implements OnInit, OnDestroy {
       error: e => { if (e.status === 404) { this.analytics = null; this.buildCharts(); } this.loadingData = false; },
     });
     this.call<any>('GET', '/transactions', undefined, this.rangeParams()).subscribe({
-      next: r => { this.transactions = r.transactions || []; this.applyFilters(); },
+      next: r => {
+        this.transactions = r.transactions || []; this.applyFilters();
+        this.unknownMerchants = r.unknown_merchants || 0; this.unknownTxns = r.unknown_transactions || 0;
+      },
       error: () => {},
     });
   }
@@ -304,6 +319,7 @@ export class AppComponent implements OnInit, OnDestroy {
       next: r => {
         this.uploading = false;
         this.flash(`${r.format}: ${r.inserted} new, ${r.skipped} already saved. ${r.total_stored} total.`);
+        this.ins = null;
         this.loadRange(); this.loadCategories();
         this.call('POST', '/rag/index').subscribe({ error: () => {} });
       },
@@ -412,20 +428,72 @@ export class AppComponent implements OnInit, OnDestroy {
       error: e => { t.included = !next; this.flash(this.errText(e, 'Could not update'), false); },
     });
   }
-  startEdit(t: any) { this.editingId = t.id; this.editVal = t.category; this.editNew = ''; }
+  startEdit(t: any) { this.editingId = t.id; this.editVal = t.category; this.editNew = ''; this.editApply = true; }
+  sameCount(t: any): number { return this.transactions.filter(x => x.merchant === t.merchant).length; }
+  catTip(t: any): string {
+    switch (t.cat_source) {
+      case 'ai': return `Set by AI (${Math.round((t.cat_confidence || 0) * 100)}% sure). Click to change.`;
+      case 'user': return 'From a rule you taught. Click to change.';
+      case 'custom': return 'You changed this transaction. Click to change.';
+      default: return 'Click to change category';
+    }
+  }
   cancelEdit() { this.editingId = null; }
   saveEdit(t: any) {
     const cat = (this.editVal === '__new__' ? this.editNew : this.editVal).trim();
     if (!cat) { this.flash('Enter a category name', false); return; }
-    this.call<any>('PATCH', `/transactions/${t.id}`, { category: cat }).subscribe({
+    const apply = this.editApply;
+    this.call<any>('PATCH', `/transactions/${t.id}`, { category: cat, apply_to_merchant: apply }).subscribe({
       next: r => {
-        t.category = r.category; t.custom_category = r.custom_category;
         this.allCategories = r.all_categories || this.allCategories;
         this.editingId = null;
-        this.refreshAnalyticsOnly();
-        this.flash(`Category set to “${r.category}”`);
+        if (apply) {            // a rule may have changed many rows: reload them
+          this.refresh();
+          this.flash(`“${r.category}” applied to ${r.affected || 1} transaction${(r.affected || 1) === 1 ? '' : 's'}. I'll remember it for future imports.`);
+        } else {
+          t.category = r.category; t.custom_category = r.custom_category; t.cat_source = r.cat_source; t.cat_confidence = r.cat_confidence;
+          this.refreshAnalyticsOnly();
+          this.flash(`Category set to “${r.category}”`);
+        }
       },
       error: e => this.flash(this.errText(e, 'Could not update'), false),
+    });
+  }
+
+  // ── AI auto-categorise + rule management ──
+  autoCategorize() {
+    if (this.catBusy || !this.unknownMerchants) return;
+    this.catBusy = true;
+    this.call<any>('POST', '/categorize/auto').subscribe({
+      next: r => {
+        this.catBusy = false; this.catResult = r;
+        if (r.classified) { this.refresh(); this.loadCategories(); this.ins = null; }
+      },
+      error: e => { this.catBusy = false; this.flash(this.errText(e, 'Auto-categorise failed'), false); },
+    });
+  }
+  openRules() { this.catResult = null; this.showRules = true; this.loadRules(); }
+  loadRules() {
+    this.rulesBusy = true;
+    this.call<any>('GET', '/categorize/rules').subscribe({
+      next: r => { this.rules = r.rules || []; this.rulesBusy = false; },
+      error: e => { this.rulesBusy = false; this.flash(this.errText(e), false); },
+    });
+  }
+  get shownRules(): any[] {
+    const q = this.ruleSearch.trim().toLowerCase();
+    return this.rules.filter(r => !q || r.merchant.toLowerCase().includes(q) || r.category.toLowerCase().includes(q));
+  }
+  changeRule(r: any, category: string) {
+    this.call('PATCH', `/categorize/rules/${r.id}`, { category }).subscribe({
+      next: () => { this.refresh(); this.loadRules(); this.loadCategories(); this.ins = null; },
+      error: e => this.flash(this.errText(e), false),
+    });
+  }
+  deleteRule(r: any) {
+    this.call('DELETE', `/categorize/rules/${r.id}`).subscribe({
+      next: () => { this.rules = this.rules.filter(x => x.id !== r.id); this.refresh(); this.ins = null; },
+      error: e => this.flash(this.errText(e), false),
     });
   }
 
@@ -446,14 +514,17 @@ export class AppComponent implements OnInit, OnDestroy {
   send() {
     const q = this.question.trim();
     if (!q || this.chatLoading) return;
+    const history = this.messages.filter(m => !m.loading && !m.error && m.text).slice(-6)
+      .map(m => ({ role: m.role, content: m.text }));
     this.messages.push({ role: 'user', text: q });
     const pending: Msg = { role: 'assistant', text: '', loading: true };
     this.messages.push(pending);
     this.question = ''; this.chatLoading = true; this.scrollChat();
-    this.call<any>('POST', '/rag/query', { question: q }).subscribe({
+    this.call<any>('POST', '/rag/query', { question: q, history }).subscribe({
       next: r => {
         pending.loading = false; pending.text = r.answer || 'No answer.'; pending.error = !!r.error;
-        pending.meta = r.model ? `${r.model} · ${r.retrieval || 'keyword'} search` : '';
+        pending.sources = r.sources; pending.grounding = r.grounding; pending.standalone = r.standalone_question;
+        pending.meta = r.model ? `${r.model} · ${r.mode === 'tools' ? r.tool_calls + ' data lookup' + (r.tool_calls === 1 ? '' : 's') : (r.retrieval || 'keyword') + ' search'}` : '';
         this.chatLoading = false; this.scrollChat(); this.checkAi();
       },
       error: e => {
@@ -461,6 +532,12 @@ export class AppComponent implements OnInit, OnDestroy {
         pending.text = this.errText(e, 'The server returned an error. Please try again.'); this.scrollChat();
       },
     });
+  }
+  groundText(g: any): string {
+    if (!g) return '';
+    return g.unverified?.length
+      ? `⚠ ${g.unverified.length} figure${g.unverified.length === 1 ? '' : 's'} could not be verified`
+      : `✓ ${g.verified} figure${g.verified === 1 ? '' : 's'} checked against your data`;
   }
   clearChat() { this.messages = []; }
   private scrollChat() {
@@ -472,6 +549,26 @@ export class AppComponent implements OnInit, OnDestroy {
       .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
       .replace(/^\s*[-*]\s+/gm, '• ').replace(/\n/g, '<br>');
   }
+
+  // ═════════════ insights ═════════════
+  loadInsights(force = false) {
+    this.insLoading = true; this.insError = '';
+    this.call<any>('POST', '/insights', { month: this.insMonth || null, force }).subscribe({
+      next: r => {
+        this.insLoading = false;
+        if (r.error === 'no_data') { this.ins = null; return; }
+        this.ins = r; this.insMonth = r.month;
+      },
+      error: e => { this.insLoading = false; this.insError = this.errText(e, 'Could not build the report'); },
+    });
+  }
+  pickMonth(m: string) { this.insMonth = m; this.loadInsights(); }
+  monthName(m: string): string {
+    const [y, mo] = (m || '').split('-');
+    const names = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+    return names[+mo - 1] ? `${names[+mo - 1]} ${y}` : m;
+  }
+  signed(v: number | null): string { return v == null ? '' : (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(0) + '%'; }
 
   // ═════════════ about + suggestions ═════════════
   loadAbout() {

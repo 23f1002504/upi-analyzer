@@ -44,6 +44,10 @@
         <svg viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
         Analytics
       </button>
+      <button class="nav" [class.on]="tab==='insights'" (click)="go('insights')">
+        <svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.7 1.8L21.5 17.5l-1.8.7L19 20l-.7-1.8-1.8-.7 1.8-.7z"/></svg>
+        Insights
+      </button>
       <button class="nav" [class.on]="tab==='transactions'" (click)="go('transactions')">
         <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
         Transactions
@@ -316,6 +320,17 @@
             </div>
           </div>
 
+          <div class="smart-bar">
+            <button class="btn-ai" (click)="autoCategorize()" [disabled]="catBusy || !unknownMerchants">
+              <span class="spark">✨</span> {{ catBusy ? 'Categorising…' : 'Auto-categorise' }}
+            </button>
+            <span class="tiny muted" *ngIf="unknownMerchants">{{ unknownMerchants }} merchant{{ unknownMerchants === 1 ? '' : 's' }} ({{ unknownTxns }} transactions) still in “Other”.
+              Sends merchant names, never account numbers, to the AI.</span>
+            <span class="tiny muted" *ngIf="!unknownMerchants">Everything is categorised.</span>
+            <span class="spacer"></span>
+            <button class="btn-ghost sm" (click)="openRules()">Category rules</button>
+          </div>
+
           <div class="table-wrap">
             <table class="tbl">
               <thead><tr>
@@ -329,8 +344,12 @@
                   <td class="nowrap dim">{{ t.date | date:'d MMM y' }}</td>
                   <td class="t-cat">
                     <ng-container *ngIf="editingId!==t.id; else editor">
-                      <button class="cat-chip" [class.custom]="t.custom_category" (click)="startEdit(t)" title="Click to change category">
-                        <i class="dot" [style.background]="colorOf(t.category)"></i>{{ t.category }}<span class="pen">✎</span>
+                      <button class="cat-chip" [class.custom]="t.cat_source==='custom'" [class.by-ai]="t.cat_source==='ai'" [class.by-rule]="t.cat_source==='user'"
+                              (click)="startEdit(t)" [title]="catTip(t)">
+                        <i class="dot" [style.background]="colorOf(t.category)"></i>{{ t.category }}
+                        <span class="tag ai-tag" *ngIf="t.cat_source==='ai'">AI</span>
+                        <span class="tag rule-tag" *ngIf="t.cat_source==='user'">rule</span>
+                        <span class="pen">✎</span>
                       </button>
                     </ng-container>
                     <ng-template #editor>
@@ -344,6 +363,10 @@
                                (keydown.enter)="saveEdit(t)" (keydown.escape)="cancelEdit()">
                         <button class="mini ok" (click)="saveEdit(t)">Save</button>
                         <button class="mini" (click)="cancelEdit()" aria-label="Cancel">✕</button>
+                        <label class="apply">
+                          <input type="checkbox" [(ngModel)]="editApply">
+                          Apply to all “{{ t.merchant }}” ({{ sameCount(t) }}) and future imports
+                        </label>
                       </div>
                     </ng-template>
                   </td>
@@ -359,6 +382,118 @@
               Show more ({{ filteredTxns.length-showN }} remaining)
             </button>
           </div>
+        </ng-container>
+      </section>
+
+      <!-- ═══════════ INSIGHTS ═══════════ -->
+      <section *ngIf="tab==='insights'">
+        <div class="empty" *ngIf="!totalStored">
+          <div class="empty-icon">✨</div>
+          <h3>No data yet</h3>
+          <p class="muted">Import a statement and I'll write you a monthly report.</p>
+        </div>
+
+        <ng-container *ngIf="totalStored">
+          <div class="row between wrap ins-head">
+            <div class="row wrap">
+              <select class="inp sm" *ngIf="ins?.months?.length" [ngModel]="insMonth" (ngModelChange)="pickMonth($event)">
+                <option *ngFor="let m of ins.months" [value]="m">{{ monthName(m) }}</option>
+              </select>
+              <span class="pill" *ngIf="ins" [class.ok]="ins.source==='ai'">{{ ins.source==='ai' ? '✨ Written by AI · ' + ins.model : 'Computed locally' }}</span>
+              <span class="ground" *ngIf="ins?.grounding" [class.warn]="ins.grounding.unverified.length">{{ groundText(ins.grounding) }}</span>
+            </div>
+            <button class="btn-ghost sm" (click)="loadInsights(true)" [disabled]="insLoading">{{ insLoading ? 'Working…' : '↻ Regenerate' }}</button>
+          </div>
+          <div class="form-err" *ngIf="insError">{{ insError }}</div>
+          <div class="empty slim" *ngIf="insLoading && !ins"><p class="muted">Analysing your month…</p></div>
+
+          <ng-container *ngIf="ins as r">
+            <div class="card hero-card">
+              <h2>{{ r.narrative.headline }}</h2>
+              <p class="lead">{{ r.narrative.summary }}</p>
+              <div class="mini-kpis">
+                <div><div class="mk-n">{{ inr(r.facts.spent) }}</div><div class="mk-l">Spent
+                  <span *ngIf="r.facts.change_vs_prev_pct !== null" [class.neg]="r.facts.change_vs_prev_pct > 0" [class.pos]="r.facts.change_vs_prev_pct < 0">{{ signed(r.facts.change_vs_prev_pct) }} vs last month</span></div></div>
+                <div><div class="mk-n pos">{{ inr(r.facts.received) }}</div><div class="mk-l">Received</div></div>
+                <div><div class="mk-n">{{ r.facts.savings_rate_pct === null ? '—' : r.facts.savings_rate_pct + '%' }}</div><div class="mk-l">Kept of income</div></div>
+                <div><div class="mk-n">{{ r.facts.payments }}</div><div class="mk-l">Payments · {{ inr(r.facts.avg_per_day) }}/day</div></div>
+              </div>
+              <div class="tiny muted" *ngIf="r.error">AI unavailable, showing a locally computed summary. ({{ r.error }})</div>
+            </div>
+
+            <div class="grid">
+              <div class="card" *ngIf="r.narrative.wins.length">
+                <h4>What went well</h4>
+                <ul class="ticks good"><li *ngFor="let w of r.narrative.wins">{{ w }}</li></ul>
+              </div>
+              <div class="card" *ngIf="r.narrative.watch_outs.length">
+                <h4>Watch out</h4>
+                <ul class="ticks warn"><li *ngFor="let w of r.narrative.watch_outs">{{ w }}</li></ul>
+              </div>
+
+              <div class="card wide" *ngIf="r.narrative.tips.length">
+                <h4>Ways to save</h4>
+                <div class="tips">
+                  <div class="tip" *ngFor="let tip of r.narrative.tips">
+                    <div class="tip-title">{{ tip.title }}</div>
+                    <div class="tip-detail">{{ tip.detail }}</div>
+                    <span class="save-chip" *ngIf="tip.est_monthly_saving">≈ {{ inr(tip.est_monthly_saving) }} / month</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card wide" *ngIf="r.facts.categories.length">
+                <h4>Categories{{ r.facts.previous_month ? ' vs ' + monthName(r.facts.previous_month) : '' }}</h4>
+                <ul class="bars">
+                  <li *ngFor="let c of r.facts.categories">
+                    <div class="bars-top">
+                      <span><i class="dot" [style.background]="colorOf(c.category)"></i>{{ c.category }}</span>
+                      <span>{{ inr(c.this_month) }}
+                        <em *ngIf="r.facts.previous_month" [class.neg]="c.change > 0" [class.pos]="c.change < 0">{{ c.change > 0 ? '▲' : c.change < 0 ? '▼' : '' }} {{ inr(c.change < 0 ? -c.change : c.change) }}</em></span>
+                    </div>
+                    <div class="bar-track"><div class="bar-fill" [style.width.%]="c.share_pct" [style.background]="colorOf(c.category)"></div></div>
+                  </li>
+                </ul>
+              </div>
+
+              <div class="card" *ngIf="r.facts.anomalies.length">
+                <h4>Unusual payments</h4>
+                <ul class="rows">
+                  <li *ngFor="let a of r.facts.anomalies">
+                    <div><div class="r-name">{{ a.merchant }}</div><div class="r-sub">{{ a.date }} · {{ a.reason }}</div></div>
+                    <div class="r-val neg">{{ inr(a.amount) }}</div>
+                  </li>
+                </ul>
+              </div>
+              <div class="card" *ngIf="r.facts.subscriptions.length">
+                <h4>Recurring payments <span class="badge">≈ {{ inr(r.facts.subscriptions_monthly_total) }} / month</span></h4>
+                <ul class="rows">
+                  <li *ngFor="let s of r.facts.subscriptions">
+                    <div><div class="r-name">{{ s.merchant }}</div><div class="r-sub">{{ s.payments }} payments · last {{ s.last_date }}</div></div>
+                    <div class="r-val">{{ inr(s.amount) }}</div>
+                  </li>
+                </ul>
+              </div>
+              <div class="card" *ngIf="r.facts.new_merchants.length">
+                <h4>New this month</h4>
+                <ul class="rows">
+                  <li *ngFor="let m of r.facts.new_merchants">
+                    <div><div class="r-name">{{ m.merchant }}</div><div class="r-sub">{{ m.payments }} payment{{ m.payments === 1 ? '' : 's' }}</div></div>
+                    <div class="r-val">{{ inr(m.total) }}</div>
+                  </li>
+                </ul>
+              </div>
+              <div class="card" *ngIf="r.facts.top_merchants.length">
+                <h4>Top merchants</h4>
+                <ul class="rows">
+                  <li *ngFor="let m of r.facts.top_merchants">
+                    <div><div class="r-name">{{ m.merchant }}</div><div class="r-sub">{{ m.payments }} payment{{ m.payments === 1 ? '' : 's' }}</div></div>
+                    <div class="r-val">{{ inr(m.total) }}</div>
+                  </li>
+                </ul>
+              </div>
+            </div>
+          </ng-container>
         </ng-container>
       </section>
 
@@ -388,7 +523,22 @@
             <div class="bubble" [class.err]="m.error">
               <span class="typing" *ngIf="m.loading"><i></i><i></i><i></i></span>
               <span *ngIf="!m.loading" [innerHTML]="md(m.text)"></span>
-              <div class="meta" *ngIf="m.meta">{{ m.meta }}</div>
+              <div class="interp" *ngIf="m.standalone">Understood as: “{{ m.standalone }}”</div>
+              <div class="ground" *ngIf="m.grounding" [class.warn]="m.grounding.unverified.length">{{ groundText(m.grounding) }}</div>
+              <div class="meta" *ngIf="m.meta">
+                {{ m.meta }}
+                <button class="src-toggle" *ngIf="m.sources?.steps?.length || m.sources?.transactions?.length" (click)="m.open = !m.open">
+                  {{ m.open ? 'Hide' : 'How I got this' }}
+                </button>
+              </div>
+              <div class="src-box" *ngIf="m.open && m.sources">
+                <div class="src-step" *ngFor="let s of m.sources.steps"><b>{{ s.label }}</b><span *ngIf="s.value"> → {{ s.value }}</span></div>
+                <table class="src-tbl" *ngIf="m.sources.transactions?.length">
+                  <tr *ngFor="let r of m.sources.transactions">
+                    <td>{{ r.date }}</td><td>{{ r.merchant }}</td><td class="r">{{ r.type === 'sent' ? '−' : '+' }}{{ inr(r.amount) }}</td><td class="dim">{{ r.category }}</td>
+                  </tr>
+                </table>
+              </div>
             </div>
           </div>
         </div>
@@ -552,6 +702,60 @@
         </div>
       </section>
 
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════ AUTO-CATEGORISE RESULT ═══════════════ -->
+<div class="modal-back" *ngIf="catResult && user" (click)="catResult=null">
+  <div class="modal wide" (click)="$event.stopPropagation()">
+    <h3>✨ Auto-categorise</h3>
+    <p class="form-err" *ngIf="catResult.error">{{ catResult.error }}</p>
+    <p class="muted" *ngIf="!catResult.error">
+      Categorised <b>{{ catResult.classified }}</b> merchant{{ catResult.classified === 1 ? '' : 's' }}<span *ngIf="catResult.uncertain">;
+      {{ catResult.uncertain }} stayed in “Other” because the AI was not sure</span>.
+      <span *ngIf="catResult.remaining">{{ catResult.remaining }} more are waiting. Run it again.</span>
+    </p>
+    <ul class="rows scroll" *ngIf="catResult.items?.length">
+      <li *ngFor="let i of catResult.items">
+        <div><div class="r-name">{{ i.merchant }}</div><div class="r-sub">{{ i.transactions }} transaction{{ i.transactions === 1 ? '' : 's' }} · {{ (i.confidence * 100) | number:'1.0-0' }}% sure</div></div>
+        <span class="cat-chip"><i class="dot" [style.background]="colorOf(i.category)"></i>{{ i.category }}</span>
+      </li>
+    </ul>
+    <p class="tiny muted">Wrong? Click any category in the table and tick “Apply to all”. I'll learn it and use it for the AI's next suggestions too.</p>
+    <div class="row end">
+      <button class="btn-ghost" (click)="openRules()">Review rules</button>
+      <button class="btn-primary" (click)="catResult=null">Done</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════ CATEGORY RULES ═══════════════ -->
+<div class="modal-back" *ngIf="showRules && user" (click)="showRules=false">
+  <div class="modal xl" (click)="$event.stopPropagation()">
+    <div class="row between"><h3>Category rules</h3><button class="mini" (click)="showRules=false">✕</button></div>
+    <p class="tiny muted">Rules you taught and ones the AI suggested. They apply to every matching transaction, including future imports.
+      Deleting a rule sends its transactions back to their original category.</p>
+    <input class="inp sm search" [(ngModel)]="ruleSearch" placeholder="Search merchant or category…">
+    <div class="table-wrap bare scroll">
+      <table class="tbl">
+        <thead><tr><th>Merchant</th><th>Category</th><th>Set by</th><th class="r">Transactions</th><th></th></tr></thead>
+        <tbody>
+          <tr *ngFor="let r of shownRules">
+            <td class="t-merchant">{{ r.merchant }}</td>
+            <td>
+              <select class="inp sm" [ngModel]="r.category" (ngModelChange)="changeRule(r, $event)">
+                <option *ngIf="!allCategories.includes(r.category)" [value]="r.category">{{ r.category }}</option>
+                <option *ngFor="let c of allCategories" [value]="c">{{ c }}</option>
+              </select>
+            </td>
+            <td><span class="tag" [class.ai-tag]="r.source==='ai'" [class.rule-tag]="r.source==='user'">{{ r.source==='ai' ? 'AI ' + ((r.confidence*100) | number:'1.0-0') + '%' : 'You' }}</span></td>
+            <td class="r">{{ r.transactions }}</td>
+            <td class="r"><button class="mini danger" (click)="deleteRule(r)">Delete</button></td>
+          </tr>
+          <tr *ngIf="!shownRules.length"><td colspan="5" class="empty-cell">{{ rulesBusy ? 'Loading…' : 'No rules yet. Use Auto-categorise, or change a category and tick “Apply to all”.' }}</td></tr>
+        </tbody>
+      </table>
     </div>
   </div>
 </div>
